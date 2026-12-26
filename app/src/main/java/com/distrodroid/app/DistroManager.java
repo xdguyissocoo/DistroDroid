@@ -171,13 +171,16 @@ public class DistroManager {
         chmod755(proot);
         chmod755(loader);
 
-        // Self-test proot so we fail early with a clear message
+        // Self-test proot (warn only; download/extract may still work and some devices block exec in self-test contexts)
         String err = prootSelfTestError();
         if (err != null) {
-            throw new RuntimeException("PRoot cannot run on this device: " + err
-                + "\nproot=" + proot + " exists=" + proot.exists() + " canExec=" + proot.canExecute() + " size=" + proot.length()
-                + "\nloader=" + loader + " exists=" + loader.exists()
-                + "\nnativeLibDir=" + nativeBinDir());
+            cb.onLog("WARNING: proot self-test failed: " + err);
+            cb.onLog("proot=" + proot + " exists=" + proot.exists() + " canExec=" + proot.canExecute() + " size=" + proot.length());
+            cb.onLog("loader=" + loader + " exists=" + loader.exists());
+            cb.onLog("nativeLibDir=" + nativeBinDir());
+            cb.onLog("Continuing anyway (download/extract may still work)...");
+        } else {
+            cb.onLog("proot OK: " + proot.getAbsolutePath());
         }
     }
 
@@ -194,11 +197,14 @@ public class DistroManager {
         try {
             File proot = prootBin();
             File loader = loaderBin();
-            ProcessBuilder pb = new ProcessBuilder(proot.getAbsolutePath(), "--version");
+            List<String> cmd = binCmd(proot);
+            cmd.add("--version");
+            ProcessBuilder pb = new ProcessBuilder(cmd);
             pb.redirectErrorStream(true);
             pb.environment().put("PROOT_LOADER", loader.getAbsolutePath());
             pb.environment().put("PROOT_NO_SECCOMP", "1");
             pb.environment().put("LD_LIBRARY_PATH", nativeBinDir().getAbsolutePath() + ":" + prootDir().getAbsolutePath());
+            pb.environment().put("PATH", nativeBinDir().getAbsolutePath() + ":" + prootDir().getAbsolutePath() + ":/system/bin");
             pb.environment().put("PROOT_TMP_DIR", tmpDir().getAbsolutePath());
             pb.environment().put("TMPDIR", tmpDir().getAbsolutePath());
             Process p = pb.start();
@@ -311,24 +317,44 @@ public class DistroManager {
     }
 
     public int runCommand(List<String> cmd, File workDir, List<String> extraEnv, LogCallback cb) throws Exception {
+        return runCommand(cmd, workDir, extraEnv, cb, true);
+    }
+
+    private int runCommand(List<String> cmd, File workDir, List<String> extraEnv, LogCallback cb, boolean allowLinkerRetry) throws Exception {
         ProcessBuilder pb = new ProcessBuilder(cmd);
         if (workDir != null) pb.directory(workDir);
         pb.redirectErrorStream(true);
+        java.util.Map<String, String> env = pb.environment();
         if (extraEnv != null) {
-            // extraEnv as KEY=VALUE
             for (String e : extraEnv) {
                 int eq = e.indexOf('=');
-                if (eq > 0) pb.environment().put(e.substring(0, eq), e.substring(eq + 1));
+                if (eq > 0) env.put(e.substring(0, eq), e.substring(eq + 1));
             }
         }
-        Process p = pb.start();
-        BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), "UTF-8"));
-        String line;
-        while ((line = br.readLine()) != null) {
-            cb.onLog(line);
+        try {
+            Process p = pb.start();
+            BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), "UTF-8"));
+            String line;
+            while ((line = br.readLine()) != null) {
+                cb.onLog(line);
+            }
+            br.close();
+            return p.waitFor();
+        } catch (java.io.IOException ex) {
+            String msg = ex.getMessage() != null ? ex.getMessage().toLowerCase() : "";
+            if (allowLinkerRetry && (msg.contains("permission denied") || msg.contains("eacces"))) {
+                // Retry via /system/bin/linker64 for ELF binaries blocked by noexec/W^X on app data dirs.
+                File linker = new File("/system/bin/linker64");
+                if (linker.exists() && cmd.size() > 0 && !cmd.get(0).equals(linker.getAbsolutePath())) {
+                    cb.onLog("Exec permission denied, retrying via linker64...");
+                    List<String> cmd2 = new ArrayList<String>();
+                    cmd2.add(linker.getAbsolutePath());
+                    cmd2.addAll(cmd);
+                    return runCommand(cmd2, workDir, extraEnv, cb, false);
+                }
+            }
+            throw ex;
         }
-        br.close();
-        return p.waitFor();
     }
 
     public void extractArchive(File archive, File destRoot, LogCallback cb) throws Exception {
@@ -349,12 +375,12 @@ public class DistroManager {
         List<String> cmd = new ArrayList<String>();
         if (needsZstd && tarBinFile.exists()) {
             // use bundled gnu tar + zstd
-            cmd.add(tarBinFile.getAbsolutePath());
+            cmd = binCmd(tarBinFile);
         } else if (busybox.exists()) {
-            cmd.add(busybox.getAbsolutePath());
+            cmd = binCmd(busybox);
             cmd.add("tar");
         } else if (tarBinFile.exists()) {
-            cmd.add(tarBinFile.getAbsolutePath());
+            cmd = binCmd(tarBinFile);
         } else {
             cmd.add("/system/bin/tar");
         }
@@ -385,10 +411,9 @@ public class DistroManager {
             rc = runCommand(cmd2, null, env, cb);
         }
         if (rc != 0 && tarBinFile.exists()) {
-            // retry with bundled tar
+            // retry with bundled tar via linker
             cb.onLog("Retrying with bundled tar...");
-            List<String> cmd3 = new ArrayList<String>();
-            cmd3.add(tarBinFile.getAbsolutePath());
+            List<String> cmd3 = binCmd(tarBinFile);
             cmd3.add("-xf");
             cmd3.add(archive.getAbsolutePath());
             cmd3.add("-C");
@@ -589,8 +614,7 @@ public class DistroManager {
             cb.onLog("Extracting squashfs: " + image.getName());
             cb.onProgress(-1, "Extracting squashfs (this can take a while)...");
             // unsquashfs -f -d destRoot image
-            List<String> cmd = new ArrayList<String>();
-            cmd.add(unsquash.getAbsolutePath());
+            List<String> cmd = binCmd(unsquash);
             cmd.add("-f");
             cmd.add("-d");
             cmd.add(destRoot.getAbsolutePath());
@@ -745,13 +769,26 @@ public class DistroManager {
         return "https://distfiles.gentoo.org/releases/arm64/autobuilds/" + path;
     }
 
+    private List<String> binCmd(File bin) {
+        // Use linker64 to avoid "permission denied" when the binary isn't marked executable
+        // (common on Android 10+ for app data dirs; also safe for nativeLibraryDir .so files).
+        List<String> cmd = new ArrayList<String>();
+        File linker = new File("/system/bin/linker64");
+        if (linker.exists()) {
+            cmd.add(linker.getAbsolutePath());
+            cmd.add(bin.getAbsolutePath());
+        } else {
+            cmd.add(bin.getAbsolutePath());
+        }
+        return cmd;
+    }
+
     public List<String> buildProotCommand(String distroId, String command) {
         File root = rootfsDir(distroId);
         File proot = prootBin();
         File loader = loaderBin();
 
-        List<String> cmd = new ArrayList<String>();
-        cmd.add(proot.getAbsolutePath());
+        List<String> cmd = binCmd(proot);
         // -0 means fake root (uid 0) which is useful for package managers
         cmd.add("-0");
         cmd.add("--link2symlink");
