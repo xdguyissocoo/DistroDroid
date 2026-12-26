@@ -50,15 +50,14 @@ public class DistroManager {
     }
 
     private File bin(String mappedName, String assetName) {
-        // Prefer nativeLibraryDir: Android marks it executable (important on Android 10+ where
-        // executing from app data dirs can fail with EACCES / "permission denied").
-        // These are bundled as libdd*.so in jniLibs and extracted by the package manager.
-        File n = new File(nativeBinDir(), mappedName);
-        if (n.exists()) return n;
-        // Fallback: copy in codeCacheDir (executable on most devices).
+        // Prefer codeCacheDir copy (original names like "tar","zstd" so child processes can find them).
+        // codeCacheDir is app-writable and executable on modern Android.
         File a = new File(prootDir(), assetName);
         if (a.exists()) return a;
-        return n;
+        // Fallback: nativeLibraryDir extracted lib (executable, but renamed to libdd*.so).
+        File n = new File(nativeBinDir(), mappedName);
+        if (n.exists()) return n;
+        return a;
     }
 
     public File prootBin() { return bin("libddproot.so", "proot"); }
@@ -151,7 +150,7 @@ public class DistroManager {
         File dir = prootDir();
         dir.mkdirs();
 
-        // Also copy bundled assets to codeCacheDir as fallback (some devices block exec from data dirs).
+        // Also copy bundled assets to codeCacheDir as fallback.
         try {
             String[] assets = ctx.getAssets().list("proot");
             if (assets != null) {
@@ -166,21 +165,22 @@ public class DistroManager {
 
         File proot = prootBin();
         File loader = loaderBin();
-        if (!proot.exists()) throw new RuntimeException("Bundled proot binary missing. Looked in " + nativeBinDir() + " and " + dir);
-        if (!loader.exists()) throw new RuntimeException("Bundled proot loader missing. Looked in " + nativeBinDir() + " and " + dir);
-        chmod755(proot);
-        chmod755(loader);
+        if (!proot.exists()) cb.onLog("WARNING: proot binary missing (shell/desktop may not work). nativeLibDir=" + nativeBinDir());
+        if (!loader.exists()) cb.onLog("WARNING: proot loader missing. nativeLibDir=" + nativeBinDir());
+        try { chmod755(proot); } catch (Throwable ignored) {}
+        try { chmod755(loader); } catch (Throwable ignored) {}
 
-        // Self-test proot (warn only; download/extract may still work and some devices block exec in self-test contexts)
-        String err = prootSelfTestError();
-        if (err != null) {
-            cb.onLog("WARNING: proot self-test failed: " + err);
-            cb.onLog("proot=" + proot + " exists=" + proot.exists() + " canExec=" + proot.canExecute() + " size=" + proot.length());
-            cb.onLog("loader=" + loader + " exists=" + loader.exists());
-            cb.onLog("nativeLibDir=" + nativeBinDir());
-            cb.onLog("Continuing anyway (download/extract may still work)...");
-        } else {
-            cb.onLog("proot OK: " + proot.getAbsolutePath());
+        // Self-test proot (warn only)
+        try {
+            String err = prootSelfTestError();
+            if (err != null) {
+                cb.onLog("WARNING: proot self-test failed: " + err);
+                cb.onLog("Continuing (download/extract does not need proot)...");
+            } else {
+                cb.onLog("proot OK: " + proot.getAbsolutePath());
+            }
+        } catch (Throwable t) {
+            cb.onLog("WARNING: proot self-test error: " + t);
         }
     }
 
@@ -332,6 +332,9 @@ public class DistroManager {
             }
         }
         try {
+            StringBuilder sbCmd = new StringBuilder();
+            for (int i=0;i<cmd.size();i++){ if(i>0) sbCmd.append(' '); sbCmd.append(cmd.get(i)); }
+            cb.onLog("exec: " + sbCmd.toString());
             Process p = pb.start();
             BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), "UTF-8"));
             String line;
@@ -372,27 +375,44 @@ public class DistroManager {
         }
 
         boolean needsZstd = name.endsWith(".tar.zst") || name.endsWith(".tzst") || name.endsWith(".zst");
+        boolean needsXz = name.endsWith(".tar.xz") || name.endsWith(".txz");
         List<String> cmd = new ArrayList<String>();
         if (needsZstd && tarBinFile.exists()) {
             // use bundled gnu tar + zstd
             cmd = binCmd(tarBinFile);
-        } else if (busybox.exists()) {
+            cmd.add("-xf");
+            cmd.add(archive.getAbsolutePath());
+            cmd.add("-C");
+            cmd.add(destRoot.getAbsolutePath());
+        } else if (needsXz && busybox.exists()) {
+            // busybox tar supports -J for xz
             cmd = binCmd(busybox);
             cmd.add("tar");
-        } else if (tarBinFile.exists()) {
-            cmd = binCmd(tarBinFile);
+            cmd.add("-xf");
+            cmd.add(archive.getAbsolutePath());
+            cmd.add("-C");
+            cmd.add(destRoot.getAbsolutePath());
         } else {
-            cmd.add("/system/bin/tar");
+            // prefer system tar first (most reliable on Android)
+            File sysTar = new File("/system/bin/tar");
+            if (sysTar.exists()) {
+                cmd.add(sysTar.getAbsolutePath());
+            } else if (busybox.exists()) {
+                cmd = binCmd(busybox);
+                cmd.add("tar");
+            } else {
+                cmd.add("tar");
+            }
+            cmd.add("-xf");
+            cmd.add(archive.getAbsolutePath());
+            cmd.add("-C");
+            cmd.add(destRoot.getAbsolutePath());
         }
-        cmd.add("-xf");
-        cmd.add(archive.getAbsolutePath());
-        cmd.add("-C");
-        cmd.add(destRoot.getAbsolutePath());
 
         List<String> env = new ArrayList<String>();
-        String path = nativeBinDir().getAbsolutePath() + ":" + prootDir().getAbsolutePath() + ":/system/bin:/system/xbin";
+        String path = prootDir().getAbsolutePath() + ":" + nativeBinDir().getAbsolutePath() + ":/system/bin:/system/xbin";
         env.add("PATH=" + path);
-        env.add("LD_LIBRARY_PATH=" + nativeBinDir().getAbsolutePath() + ":" + prootDir().getAbsolutePath());
+        env.add("LD_LIBRARY_PATH=" + prootDir().getAbsolutePath() + ":" + nativeBinDir().getAbsolutePath());
         env.add("TMPDIR=" + tmpDir().getAbsolutePath());
         env.add("PROOT_TMP_DIR=" + tmpDir().getAbsolutePath());
 
@@ -816,10 +836,33 @@ public class DistroManager {
         return "https://distfiles.gentoo.org/releases/arm64/autobuilds/" + path;
     }
 
+    private boolean isStaticOrNoInterp(File bin) {
+        try {
+            java.io.FileInputStream fis = new java.io.FileInputStream(bin);
+            byte[] hdr = new byte[256];
+            int n = fis.read(hdr);
+            fis.close();
+            if (n < 64) return false;
+            // ELF magic
+            if (hdr[0] != 0x7f || hdr[1] != 'E' || hdr[2] != 'L' || hdr[3] != 'F') return false;
+            // scan for "PT_INTERP" absence is hard from raw header; but our busybox is static (no NEEDED).
+            // Heuristic: check for string "/system/bin/linker" in file header area? no.
+            // Instead: if filename contains busybox, treat as static executable.
+            String name = bin.getName().toLowerCase();
+            if (name.contains("busybox")) return true;
+            return false;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
     private List<String> binCmd(File bin) {
-        // Use linker64 to avoid "permission denied" when the binary isn't marked executable
-        // (common on Android 10+ for app data dirs; also safe for nativeLibraryDir .so files).
         List<String> cmd = new ArrayList<String>();
+        // Static PIE binaries (busybox) should be executed directly; linker64 won't work for no-interp.
+        if (isStaticOrNoInterp(bin)) {
+            cmd.add(bin.getAbsolutePath());
+            return cmd;
+        }
         File linker = new File("/system/bin/linker64");
         if (linker.exists()) {
             cmd.add(linker.getAbsolutePath());
