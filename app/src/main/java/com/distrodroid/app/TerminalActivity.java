@@ -23,6 +23,8 @@ public class TerminalActivity extends Activity {
     private DistroManager dm;
     private String distroId;
     private String distroName;
+    private String autoCommand = null;
+    private boolean desktopMode = false;
     private Handler main = new Handler(Looper.getMainLooper());
 
     @Override
@@ -33,11 +35,13 @@ public class TerminalActivity extends Activity {
 
         distroId = getIntent().getStringExtra("distro_id");
         distroName = getIntent().getStringExtra("distro_name");
+        autoCommand = getIntent().getStringExtra("command");
+        desktopMode = getIntent().getBooleanExtra("desktop_mode", false);
         if (distroId == null) distroId = "debian";
         if (distroName == null) distroName = distroId;
 
         TextView title = findViewById(R.id.term_title);
-        title.setText(distroName);
+        title.setText(desktopMode ? (distroName + " (Desktop setup)") : distroName);
 
         findViewById(R.id.btn_back).setOnClickListener(v -> finish());
         findViewById(R.id.btn_ctrlc).setOnClickListener(v -> sendCtrlC());
@@ -96,7 +100,7 @@ public class TerminalActivity extends Activity {
             }
         } catch (Exception ignored) {}
 
-        List<String> cmdList = dm.buildProotCommand(distroId, null);
+        List<String> cmdList = dm.buildProotCommand(distroId, autoCommand);
         String[] cmd = cmdList.toArray(new String[0]);
         String[] env = dm.buildProotEnv();
         String cwd = dm.rootfsDir(distroId).getAbsolutePath();

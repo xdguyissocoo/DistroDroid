@@ -679,21 +679,68 @@ public class DistroManager {
         }
         if ("gentoo".equals(id)) {
             cb.onLog("Gentoo stage3 ready. Run 'emerge --sync' after first boot to set up portage.");
-            // gentoo needs resolv.conf and portage dir
             new File(root, "var/db/repos/gentoo").mkdirs();
         }
         if ("arch".equals(id)) {
             cb.onLog("Arch Linux ARM ready. Run 'pacman-key --init && pacman-key --populate archlinuxarm' on first boot if needed.");
-            // fix pacman.conf for arm
-            File pacman = new File(etc, "pacman.conf");
-            if (pacman.exists()) {
-                // ok
-            }
         }
 
-        // Write a helper script inside the rootfs
+        // desktop helper (installs XFCE + TigerVNC on demand inside distro)
         File usrLocalBin = new File(root, "usr/local/bin");
         usrLocalBin.mkdirs();
+        writeFile(new File(usrLocalBin, "distrodroid-desktop"),
+            "#!/bin/sh\n" +
+            "set -e\n" +
+            "export DISPLAY=:1\n" +
+            "export HOME=/root\n" +
+            "export USER=root\n" +
+            "mkdir -p /root/.vnc /tmp /var/log\n" +
+            "LOG=/var/log/distrodroid-desktop.log\n" +
+            "echo '=== distrodroid-desktop start ===' | tee -a \"$LOG\"\n" +
+            "if ! command -v vncserver >/dev/null 2>&1 && ! command -v Xtigervnc >/dev/null 2>&1; then\n" +
+            "  echo 'Installing desktop packages (XFCE + VNC)...' | tee -a \"$LOG\"\n" +
+            "  if command -v apt-get >/dev/null 2>&1; then\n" +
+            "    apt-get update 2>&1 | tee -a \"$LOG\" || true\n" +
+            "    DEBIAN_FRONTEND=noninteractive apt-get install -y tigervnc-standalone-server tigervnc-common dbus-x11 xfce4 xfce4-terminal xterm fonts-dejavu-core 2>&1 | tee -a \"$LOG\" || DEBIAN_FRONTEND=noninteractive apt-get install -y tightvncserver xfce4 xfce4-terminal xterm dbus-x11 2>&1 | tee -a \"$LOG\" || true\n" +
+            "  elif command -v pacman >/dev/null 2>&1; then\n" +
+            "    pacman -Sy --noconfirm tigervnc xfce4 xfce4-terminal xterm dbus 2>&1 | tee -a \"$LOG\" || true\n" +
+            "  elif command -v apk >/dev/null 2>&1; then\n" +
+            "    apk add --no-cache tigervnc xfce4 xfce4-terminal dbus-x11 xterm font-dejavu 2>&1 | tee -a \"$LOG\" || true\n" +
+            "  elif command -v emerge >/dev/null 2>&1; then\n" +
+            "    echo 'Gentoo detected: install manually: emerge --ask net-misc/tigervnc xfce-base/xfce4-meta' | tee -a \"$LOG\"\n" +
+            "  fi\n" +
+            "fi\n" +
+            "mkdir -p /root/.vnc\n" +
+            "cat > /root/.vnc/xstartup << 'XST'\n" +
+            "#!/bin/sh\n" +
+            "unset SESSION_MANAGER\n" +
+            "unset DBUS_SESSION_BUS_ADDRESS\n" +
+            "export XKL_XMODMAP_DISABLE=1\n" +
+            "if command -v startxfce4 >/dev/null 2>&1; then exec dbus-launch --exit-with-session startxfce4; fi\n" +
+            "if command -v startlxde >/dev/null 2>&1; then exec startlxde; fi\n" +
+            "if command -v mate-session >/dev/null 2>&1; then exec mate-session; fi\n" +
+            "exec xterm\n" +
+            "XST\n" +
+            "chmod +x /root/.vnc/xstartup\n" +
+            "if command -v vncpasswd >/dev/null 2>&1; then printf 'distrodroid\\ndistrodroid\\n\\n' | vncpasswd /root/.vnc/passwd >/dev/null 2>&1 || true; fi\n" +
+            "vncserver -kill :1 >/dev/null 2>&1 || true\n" +
+            "rm -f /tmp/.X1-lock /tmp/.X11-unix/X1 2>/dev/null || true\n" +
+            "echo 'Starting VNC desktop on 127.0.0.1:5901 (display :1)' | tee -a \"$LOG\"\n" +
+            "if command -v vncserver >/dev/null 2>&1; then\n" +
+            "  vncserver :1 -geometry 1280x720 -depth 24 -localhost yes -SecurityTypes None --I-KNOW-THIS-IS-INSECURE 2>&1 | tee -a \"$LOG\" || vncserver :1 -geometry 1280x720 -depth 24 -localhost yes 2>&1 | tee -a \"$LOG\" || vncserver :1 -geometry 1280x720 -depth 24 2>&1 | tee -a \"$LOG\" || true\n" +
+            "elif command -v Xtigervnc >/dev/null 2>&1; then\n" +
+            "  Xtigervnc :1 -geometry 1280x720 -depth 24 -localhost -SecurityTypes None -rfbport 5901 >> \"$LOG\" 2>&1 &\n" +
+            "  sleep 2\n" +
+            "  DISPLAY=:1 dbus-launch --exit-with-session startxfce4 >> \"$LOG\" 2>&1 &\n" +
+            "else\n" +
+            "  echo 'No VNC server found. Install tigervnc/tightvncserver.' | tee -a \"$LOG\"\n" +
+            "  exit 1\n" +
+            "fi\n" +
+            "echo 'Desktop started. Password (if prompted): distrodroid' | tee -a \"$LOG\"\n" +
+            "tail -f /root/.vnc/*:1.log 2>/dev/null || tail -f /var/log/distrodroid-desktop.log 2>/dev/null || tail -f /dev/null\n");
+        new File(usrLocalBin, "distrodroid-desktop").setExecutable(true, false);
+
+        // Write a helper script inside the rootfs
         writeFile(new File(usrLocalBin, "distrodroid-fixdns"),
             "#!/bin/sh\n" +
             "echo 'nameserver 8.8.8.8' > /etc/resolv.conf\n" +

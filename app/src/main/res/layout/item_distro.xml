@@ -53,9 +53,20 @@
             android:layout_width="0dp"
             android:layout_height="40dp"
             android:layout_weight="1"
-            android:text="Open"
+            android:text="Shell"
             android:textAllCaps="false"
             android:backgroundTint="@color/accent"
+            android:textColor="#0F1115" />
+
+        <Button
+            android:id="@+id/btn_desktop"
+            android:layout_width="0dp"
+            android:layout_height="40dp"
+            android:layout_weight="1"
+            android:layout_marginLeft="8dp"
+            android:text="Desktop"
+            android:textAllCaps="false"
+            android:backgroundTint="@color/accent2"
             android:textColor="#0F1115" />
 
         <Button

@@ -52,6 +52,7 @@ public class MainActivity extends Activity {
                 TextView name = convertView.findViewById(R.id.distro_name);
                 TextView meta = convertView.findViewById(R.id.distro_meta);
                 Button open = convertView.findViewById(R.id.btn_open);
+                Button desktop = convertView.findViewById(R.id.btn_desktop);
                 Button remove = convertView.findViewById(R.id.btn_remove);
 
                 icon.setText(iconFor(d.id));
@@ -60,6 +61,7 @@ public class MainActivity extends Activity {
                 meta.setText(size + " • " + d.id + " • no root");
 
                 open.setOnClickListener(v -> openDistro(d));
+                desktop.setOnClickListener(v -> openDesktop(d));
                 remove.setOnClickListener(v -> confirmRemove(d));
                 convertView.setOnClickListener(v -> openDistro(d));
                 return convertView;
@@ -97,6 +99,13 @@ public class MainActivity extends Activity {
 
     private void openDistro(InstalledDistro d) {
         Intent i = new Intent(this, TerminalActivity.class);
+        i.putExtra("distro_id", d.id);
+        i.putExtra("distro_name", d.name);
+        startActivity(i);
+    }
+
+    private void openDesktop(InstalledDistro d) {
+        Intent i = new Intent(this, DesktopActivity.class);
         i.putExtra("distro_id", d.id);
         i.putExtra("distro_name", d.name);
         startActivity(i);

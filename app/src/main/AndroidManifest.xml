@@ -39,6 +39,11 @@
             android:configChanges="orientation|screenSize|keyboard|keyboardHidden"
             android:windowSoftInputMode="adjustResize" />
         <activity
+            android:name=".DesktopActivity"
+            android:exported="false"
+            android:configChanges="orientation|screenSize|keyboard|keyboardHidden"
+            android:windowSoftInputMode="adjustResize" />
+        <activity
             android:name=".InstallActivity"
             android:exported="false"
             android:configChanges="orientation|screenSize|keyboard|keyboardHidden" />
