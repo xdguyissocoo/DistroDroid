@@ -37,7 +37,7 @@
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:layout_marginTop="8dp"
-            android:text="Choose a distro to install (real rootfs, no root). You can also import your own .tar/.tar.gz/.tar.xz/.tar.zst or .iso file."
+            android:text="Choose a distro to install (real rootfs, no root). Downloads run in the background with a notification, so you can leave the app. For best results, disable battery optimization for DistroDroid."
             android:textColor="@color/muted"
             android:textSize="13sp" />
 

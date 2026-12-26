@@ -1,9 +1,15 @@
 package com.distrodroid.app;
 
+import android.Manifest;
 import android.app.Activity;
+import android.content.BroadcastReceiver;
+import android.content.Context;
 import android.content.Intent;
+import android.content.IntentFilter;
+import android.content.pm.PackageManager;
 import android.database.Cursor;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.provider.OpenableColumns;
 import android.view.View;
@@ -16,13 +22,11 @@ import android.widget.RadioGroup;
 import android.widget.TextView;
 import android.widget.Toast;
 
-import java.io.File;
-import java.io.FileOutputStream;
-import java.io.InputStream;
 import java.util.List;
 
 public class InstallActivity extends Activity {
     private static final int REQ_PICK_FILE = 1001;
+    private static final int REQ_NOTIF = 1002;
 
     private DistroManager dm;
     private RadioGroup group;
@@ -37,6 +41,40 @@ public class InstallActivity extends Activity {
     private Uri pickedUri = null;
     private String pickedDisplayName = null;
     private volatile boolean installing = false;
+
+    private final BroadcastReceiver recv = new BroadcastReceiver() {
+        @Override
+        public void onReceive(Context context, Intent intent) {
+            if (intent == null) return;
+            if (!InstallService.BROADCAST_PROGRESS.equals(intent.getAction())) return;
+            String msg = intent.getStringExtra(InstallService.EXTRA_MSG);
+            int pct = intent.getIntExtra(InstallService.EXTRA_PERCENT, -1);
+            String log = intent.getStringExtra(InstallService.EXTRA_LOG);
+            boolean done = intent.getBooleanExtra(InstallService.EXTRA_DONE, false);
+            boolean ok = intent.getBooleanExtra(InstallService.EXTRA_OK, false);
+            if (log != null) appendLogLocal(log);
+            if (msg != null) {
+                if (pct >= 0) {
+                    progress.setIndeterminate(false);
+                    progress.setProgress(Math.max(0, Math.min(100, pct)));
+                } else {
+                    progress.setIndeterminate(true);
+                }
+                progressText.setText(msg);
+            }
+            if (done) {
+                installing = false;
+                btnInstall.setEnabled(true);
+                progress.setIndeterminate(false);
+                if (ok) {
+                    progress.setProgress(100);
+                    Toast.makeText(InstallActivity.this, msg, Toast.LENGTH_LONG).show();
+                } else {
+                    Toast.makeText(InstallActivity.this, msg, Toast.LENGTH_LONG).show();
+                }
+            }
+        }
+    };
 
     @Override
     protected void onCreate(Bundle savedInstanceState) {
@@ -59,12 +97,61 @@ public class InstallActivity extends Activity {
         buildOptions();
 
         btnInstall.setOnClickListener(v -> {
-            if (installing) {
-                Toast.makeText(this, "Installation already running", Toast.LENGTH_SHORT).show();
+            if (installing || InstallService.isRunning) {
+                Toast.makeText(this, "Installation already running in background", Toast.LENGTH_SHORT).show();
                 return;
             }
             startInstall();
         });
+
+        restoreState();
+        ensureNotifPermission();
+    }
+
+    @Override
+    protected void onResume() {
+        super.onResume();
+        IntentFilter f = new IntentFilter(InstallService.BROADCAST_PROGRESS);
+        if (Build.VERSION.SDK_INT >= 33) {
+            registerReceiver(recv, f, Context.RECEIVER_NOT_EXPORTED);
+        } else {
+            registerReceiver(recv, f);
+        }
+        restoreState();
+    }
+
+    @Override
+    protected void onPause() {
+        super.onPause();
+        try { unregisterReceiver(recv); } catch (Throwable ignored) {}
+    }
+
+    private void restoreState() {
+        if (InstallService.isRunning) {
+            installing = true;
+            btnInstall.setEnabled(false);
+            progressText.setText(InstallService.lastMsg != null ? InstallService.lastMsg : "Installing in background...");
+            if (InstallService.lastPercent >= 0) {
+                progress.setIndeterminate(false);
+                progress.setProgress(InstallService.lastPercent);
+            } else {
+                progress.setIndeterminate(true);
+            }
+        } else {
+            installing = false;
+            btnInstall.setEnabled(true);
+        }
+        if (InstallService.lastLog != null && !InstallService.lastLog.isEmpty()) {
+            logText.setText(InstallService.lastLog);
+        }
+    }
+
+    private void ensureNotifPermission() {
+        if (Build.VERSION.SDK_INT >= 33) {
+            if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED) {
+                requestPermissions(new String[]{Manifest.permission.POST_NOTIFICATIONS}, REQ_NOTIF);
+            }
+        }
     }
 
     private void buildOptions() {
@@ -80,7 +167,6 @@ public class InstallActivity extends Activity {
             rb.setTag(d.id);
             group.addView(rb);
         }
-        // custom option
         RadioButton custom = new RadioButton(this);
         custom.setId(idBase + distros.size());
         custom.setText("Import custom image (ISO / rootfs tar)\nPick your own .iso, .tar, .tar.gz, .tar.xz, .tar.zst");
@@ -89,7 +175,7 @@ public class InstallActivity extends Activity {
         custom.setTag("custom");
         group.addView(custom);
 
-        group.check(idBase); // default debian
+        group.check(idBase);
 
         group.setOnCheckedChangeListener((g, checkedId) -> {
             RadioButton rb = findViewById(checkedId);
@@ -121,6 +207,11 @@ public class InstallActivity extends Activity {
         super.onActivityResult(requestCode, resultCode, data);
         if (requestCode == REQ_PICK_FILE && resultCode == RESULT_OK && data != null) {
             pickedUri = data.getData();
+            try {
+                // persist read permission so background service can read it
+                final int takeFlags = data.getFlags() & (Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                if (pickedUri != null) getContentResolver().takePersistableUriPermission(pickedUri, takeFlags);
+            } catch (Throwable ignored) {}
             pickedDisplayName = queryName(pickedUri);
             customPath.setText(pickedDisplayName != null ? pickedDisplayName : pickedUri.toString());
             if (customName.getText().toString().trim().isEmpty() && pickedDisplayName != null) {
@@ -158,7 +249,17 @@ public class InstallActivity extends Activity {
             if (name.isEmpty()) name = (pickedDisplayName != null ? pickedDisplayName : "custom");
             final String finalName = name;
             final String id = DistroManager.sanitize(name.toLowerCase().replace(" ", "-"));
-            runInstallCustom(id, finalName, pickedUri, pickedDisplayName);
+            if (dm.isInstalled(id)) {
+                Toast.makeText(this, "A distro named '" + id + "' is already installed. Choose a different name or remove it first.", Toast.LENGTH_LONG).show();
+                return;
+            }
+            Intent si = new Intent(this, InstallService.class);
+            si.setAction(InstallService.ACTION_START_IMPORT);
+            si.putExtra(InstallService.EXTRA_DISTRO_ID, id);
+            si.putExtra(InstallService.EXTRA_NAME, finalName);
+            si.putExtra(InstallService.EXTRA_URI, pickedUri.toString());
+            si.putExtra(InstallService.EXTRA_DISPLAY, pickedDisplayName);
+            startServiceCompat(si);
         } else {
             Distro d = DistroCatalog.byId(tag);
             if (d == null) { Toast.makeText(this, "Unknown distro", Toast.LENGTH_SHORT).show(); return; }
@@ -166,194 +267,32 @@ public class InstallActivity extends Activity {
                 Toast.makeText(this, d.name + " is already installed. Remove it first to reinstall.", Toast.LENGTH_LONG).show();
                 return;
             }
-            runInstallDistro(d);
+            Intent si = new Intent(this, InstallService.class);
+            si.setAction(InstallService.ACTION_START_DISTRO);
+            si.putExtra(InstallService.EXTRA_DISTRO_ID, d.id);
+            startServiceCompat(si);
         }
-    }
 
-    private void appendLog(String line) {
-        runOnUiThread(() -> {
-            CharSequence old = logText.getText();
-            String s = (old == null ? "" : old.toString());
-            if (s.length() > 12000) s = s.substring(s.length() - 8000);
-            s = s + line + "\n";
-            logText.setText(s);
-        });
-    }
-
-    private void setProgressUi(int pct, String msg) {
-        runOnUiThread(() -> {
-            if (pct >= 0) {
-                progress.setIndeterminate(false);
-                progress.setProgress(Math.max(0, Math.min(100, pct)));
-            } else {
-                progress.setIndeterminate(true);
-            }
-            progressText.setText(msg);
-        });
-    }
-
-    private DistroManager.LogCallback cb() {
-        return new DistroManager.LogCallback() {
-            @Override public void onLog(String line) { appendLog(line); }
-            @Override public void onProgress(int percent, String msg) { setProgressUi(percent, msg); }
-            @Override public void onDone(boolean ok, String msg) { appendLog(msg); }
-        };
-    }
-
-    private void runInstallDistro(final Distro d) {
         installing = true;
         btnInstall.setEnabled(false);
         progress.setIndeterminate(true);
-        progressText.setText("Starting...");
+        progressText.setText("Starting background install...");
         logText.setText("");
-        appendLog("==> Installing " + d.name);
-        appendLog("Target: " + dm.rootfsDir(d.id).getAbsolutePath());
-
-        new Thread(() -> {
-            File archive = null;
-            try {
-                dm.ensureProotInstalled(cb());
-                // clean target
-                File root = dm.rootfsDir(d.id);
-                if (root.exists()) dm.deleteRecursive(root);
-                root.mkdirs();
-
-                String url = d.installUrl;
-                if ("GENTOO_LATEST".equals(url)) {
-                    setProgressUi(-1, "Resolving latest Gentoo stage3...");
-                    url = dm.resolveGentooUrl(cb());
-                }
-                appendLog("Source: " + url);
-
-                String fileName = url.substring(url.lastIndexOf('/') + 1);
-                if (fileName.isEmpty() || !fileName.contains(".")) fileName = d.id + ".tar.gz";
-                archive = new File(dm.tmpDir(), fileName);
-                if (archive.exists()) archive.delete();
-
-                dm.downloadToFile(url, archive, cb());
-
-                setProgressUi(-1, "Extracting rootfs...");
-                dm.extractArchive(archive, root, cb());
-
-                setProgressUi(-1, "Configuring...");
-                dm.setupDistro(d.id, d.name, cb());
-
-                // cleanup
-                try { if (archive.exists()) archive.delete(); } catch (Throwable ignored) {}
-
-                setProgressUi(100, "Installed!");
-                appendLog("==> DONE. " + d.name + " is ready.");
-                runOnUiThread(() -> {
-                    installing = false;
-                    btnInstall.setEnabled(true);
-                    Toast.makeText(InstallActivity.this, d.name + " installed", Toast.LENGTH_LONG).show();
-                });
-            } catch (final Throwable t) {
-                final String msg = (t.getMessage() != null && !t.getMessage().isEmpty()) ? t.getMessage() : t.toString();
-                appendLog("ERROR: " + msg);
-                try {
-                    java.io.StringWriter sw = new java.io.StringWriter();
-                    t.printStackTrace(new java.io.PrintWriter(sw));
-                    String st = sw.toString();
-                    if (st.length() > 2000) st = st.substring(0, 2000);
-                    appendLog(st);
-                } catch (Throwable ignored) {}
-                try { if (archive != null && archive.exists()) archive.delete(); } catch (Throwable ignored) {}
-                // cleanup partial install
-                // keep partial dir only if we want debugging? no, clean up
-        try { dm.deleteRecursive(dm.distroDir(d.id)); } catch (Throwable ignored) {}
-                runOnUiThread(() -> {
-                    installing = false;
-                    btnInstall.setEnabled(true);
-                    progress.setIndeterminate(false);
-                    progressText.setText("Failed: " + t.getMessage());
-                    Toast.makeText(InstallActivity.this, "Install failed: " + t.getMessage(), Toast.LENGTH_LONG).show();
-                });
-            }
-        }, "installer").start();
+        InstallService.lastLog = "";
+        InstallService.lastDone = false;
+        Toast.makeText(this, "Install started in background. You can leave the app.", Toast.LENGTH_LONG).show();
     }
 
-    private void runInstallCustom(final String id, final String name, final Uri uri, final String displayName) {
-        if (dm.isInstalled(id)) {
-            Toast.makeText(this, "A distro named '" + id + "' is already installed. Choose a different name or remove it first.", Toast.LENGTH_LONG).show();
-            return;
-        }
-        installing = true;
-        btnInstall.setEnabled(false);
-        progress.setIndeterminate(true);
-        progressText.setText("Importing...");
-        logText.setText("");
-        appendLog("==> Importing custom image: " + name);
+    private void startServiceCompat(Intent i) {
+        if (Build.VERSION.SDK_INT >= 26) startForegroundService(i);
+        else startService(i);
+    }
 
-        new Thread(() -> {
-            File archive = null;
-            try {
-                dm.ensureProotInstalled(cb());
-                File root = dm.rootfsDir(id);
-                if (root.exists()) dm.deleteRecursive(root);
-                root.mkdirs();
-
-                String fname = displayName != null ? displayName : ("import-" + System.currentTimeMillis());
-                archive = new File(dm.tmpDir(), fname);
-                if (archive.exists()) archive.delete();
-
-                appendLog("Copying file into app storage...");
-                setProgressUi(-1, "Copying selected file...");
-                InputStream in = getContentResolver().openInputStream(uri);
-                if (in == null) throw new RuntimeException("Could not open selected file");
-                FileOutputStream os = new FileOutputStream(archive);
-                byte[] buf = new byte[65536];
-                long got = 0;
-                int n;
-                long last = System.currentTimeMillis();
-                while ((n = in.read(buf)) >= 0) {
-                    os.write(buf, 0, n);
-                    got += n;
-                    long now = System.currentTimeMillis();
-                    if (now - last > 800) {
-                        last = now;
-                        setProgressUi(-1, "Copying: " + DistroManager.humanSize(got));
-                    }
-                }
-                os.close();
-                in.close();
-                appendLog("Copied: " + DistroManager.humanSize(got));
-
-                setProgressUi(-1, "Extracting...");
-                dm.extractArchive(archive, root, cb());
-
-                setProgressUi(-1, "Configuring...");
-                dm.setupDistro(id, name, cb());
-
-                try { if (archive.exists()) archive.delete(); } catch (Throwable ignored) {}
-
-                setProgressUi(100, "Imported!");
-                appendLog("==> DONE. " + name + " is ready.");
-                runOnUiThread(() -> {
-                    installing = false;
-                    btnInstall.setEnabled(true);
-                    Toast.makeText(InstallActivity.this, name + " imported", Toast.LENGTH_LONG).show();
-                });
-            } catch (final Throwable t) {
-                final String msg = (t.getMessage() != null && !t.getMessage().isEmpty()) ? t.getMessage() : t.toString();
-                appendLog("ERROR: " + msg);
-                try {
-                    java.io.StringWriter sw = new java.io.StringWriter();
-                    t.printStackTrace(new java.io.PrintWriter(sw));
-                    String st = sw.toString();
-                    if (st.length() > 2000) st = st.substring(0, 2000);
-                    appendLog(st);
-                } catch (Throwable ignored) {}
-                try { if (archive != null && archive.exists()) archive.delete(); } catch (Throwable ignored) {}
-                try { dm.deleteRecursive(dm.distroDir(id)); } catch (Throwable ignored) {}
-                runOnUiThread(() -> {
-                    installing = false;
-                    btnInstall.setEnabled(true);
-                    progress.setIndeterminate(false);
-                    progressText.setText("Failed: " + t.getMessage());
-                    Toast.makeText(InstallActivity.this, "Import failed: " + t.getMessage(), Toast.LENGTH_LONG).show();
-                });
-            }
-        }, "importer").start();
+    private void appendLogLocal(String line) {
+        CharSequence old = logText.getText();
+        String s = (old == null ? "" : old.toString());
+        if (s.length() > 12000) s = s.substring(s.length() - 8000);
+        s = s + line + "\n";
+        logText.setText(s);
     }
 }
