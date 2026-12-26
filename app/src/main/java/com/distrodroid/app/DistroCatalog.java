@@ -14,7 +14,7 @@ public class DistroCatalog {
             "debian",
             "Debian 12 (Bookworm)",
             "Stable, minimal base. Great general-purpose distro. (apt)",
-            "https://github.com/termux/proot-distro/releases/download/v4.18.0/debian-bookworm-aarch64-pd-v4.18.0.tar.xz",
+            "https://github.com/termux/proot-distro/releases/download/v4.17.3/debian-bookworm-aarch64-pd-v4.17.3.tar.xz",
             380
         ));
 
@@ -46,7 +46,7 @@ public class DistroCatalog {
             "mint",
             "Linux Mint (Ubuntu base)",
             "Ubuntu ARM64 base configured with Mint-style packages. Mint has no official ARM64 rootfs.",
-            "https://github.com/termux/proot-distro/releases/download/v4.18.0/ubuntu-noble-aarch64-pd-v4.18.0.tar.xz",
+            "https://github.com/termux/proot-distro/releases/download/v4.17.3/ubuntu-noble-aarch64-pd-v4.17.3.tar.xz",
             450
         ));
 
