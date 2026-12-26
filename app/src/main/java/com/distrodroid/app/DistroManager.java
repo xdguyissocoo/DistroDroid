@@ -1,0 +1,763 @@
+package com.distrodroid.app;
+
+import android.content.Context;
+import android.os.Build;
+import android.system.Os;
+
+import org.json.JSONObject;
+
+import java.io.BufferedInputStream;
+import java.io.BufferedOutputStream;
+import java.io.BufferedReader;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
+import java.io.FileWriter;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.net.HttpURLConnection;
+import java.net.URL;
+import java.util.ArrayList;
+import java.util.Arrays;
+import java.util.List;
+
+public class DistroManager {
+    private final Context ctx;
+
+    public interface LogCallback {
+        void onLog(String line);
+        void onProgress(int percent, String msg);
+        void onDone(boolean ok, String msg);
+    }
+
+    public DistroManager(Context ctx) {
+        this.ctx = ctx.getApplicationContext();
+    }
+
+    public File filesDir() { return ctx.getFilesDir(); }
+    public File distrosDir() { File f = new File(filesDir(), "distros"); f.mkdirs(); return f; }
+    public File tmpDir() { File f = new File(filesDir(), "tmp"); f.mkdirs(); return f; }
+    public File prootDir() { File f = new File(filesDir(), "proot"); f.mkdirs(); return f; }
+    public File distroDir(String id) { return new File(distrosDir(), sanitize(id)); }
+    public File rootfsDir(String id) { return new File(distroDir(id), "rootfs"); }
+    public File metaFile(String id) { return new File(distroDir(id), "distro.json"); }
+
+    public static String sanitize(String s) {
+        return s.replaceAll("[^a-zA-Z0-9._-]", "_");
+    }
+
+    public boolean isInstalled(String id) {
+        File root = rootfsDir(id);
+        File etc = new File(root, "etc");
+        File bin = new File(root, "bin");
+        File usrBin = new File(root, "usr/bin");
+        return root.exists() && root.isDirectory() && (etc.exists() || bin.exists() || usrBin.exists());
+    }
+
+    public List<InstalledDistro> listInstalled() {
+        List<InstalledDistro> out = new ArrayList<InstalledDistro>();
+        File[] dirs = distrosDir().listFiles();
+        if (dirs == null) return out;
+        Arrays.sort(dirs, (a, b) -> a.getName().compareToIgnoreCase(b.getName()));
+        for (File d : dirs) {
+            if (!d.isDirectory()) continue;
+            String id = d.getName();
+            if (!isInstalled(id)) continue;
+            InstalledDistro info = readMeta(id);
+            if (info == null) {
+                info = new InstalledDistro();
+                info.id = id;
+                info.name = id;
+                info.source = "unknown";
+            }
+            info.installed = true;
+            info.sizeBytes = dirSize(rootfsDir(id));
+            out.add(info);
+        }
+        return out;
+    }
+
+    public InstalledDistro readMeta(String id) {
+        try {
+            File f = metaFile(id);
+            if (!f.exists()) return null;
+            String s = readAll(f);
+            JSONObject o = new JSONObject(s);
+            InstalledDistro d = new InstalledDistro();
+            d.id = o.optString("id", id);
+            d.name = o.optString("name", id);
+            d.source = o.optString("source", "");
+            d.installDate = o.optLong("installDate", 0);
+            d.installed = true;
+            return d;
+        } catch (Throwable t) {
+            return null;
+        }
+    }
+
+    public void writeMeta(String id, String name, String source) {
+        try {
+            JSONObject o = new JSONObject();
+            o.put("id", id);
+            o.put("name", name);
+            o.put("source", source);
+            o.put("installDate", System.currentTimeMillis());
+            FileWriter fw = new FileWriter(metaFile(id));
+            fw.write(o.toString(2));
+            fw.close();
+        } catch (Throwable ignored) {}
+    }
+
+    public static String readAll(File f) throws Exception {
+        StringBuilder sb = new StringBuilder();
+        BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(f), "UTF-8"));
+        char[] buf = new char[4096];
+        int n;
+        while ((n = br.read(buf)) >= 0) sb.append(buf, 0, n);
+        br.close();
+        return sb.toString();
+    }
+
+    public void ensureProotInstalled(LogCallback cb) throws Exception {
+        File proot = new File(prootDir(), "proot");
+        File loader = new File(prootDir(), "loader");
+        File libtalloc = new File(prootDir(), "libtalloc.so.2");
+        File libshmem = new File(prootDir(), "libandroid-shmem.so");
+        File busybox = new File(prootDir(), "busybox");
+
+        copyAssetIfNeeded("proot/proot", proot);
+        copyAssetIfNeeded("proot/loader", loader);
+        copyAssetIfNeeded("proot/libtalloc.so.2", libtalloc);
+        copyAssetIfNeeded("proot/libandroid-shmem.so", libshmem);
+        copyAssetIfNeeded("proot/busybox", busybox);
+
+        // also make sure loader is named exactly what proot expects? proot uses PROOT_LOADER env
+        chmod755(proot);
+        chmod755(loader);
+        chmod755(busybox);
+        chmod755(libtalloc);
+        chmod755(libshmem);
+    }
+
+    private void copyAssetIfNeeded(String assetName, File out) throws Exception {
+        // Always overwrite to allow upgrades
+        out.getParentFile().mkdirs();
+        InputStream in = ctx.getAssets().open(assetName);
+        OutputStream os = new FileOutputStream(out);
+        byte[] buf = new byte[65536];
+        int n;
+        while ((n = in.read(buf)) >= 0) os.write(buf, 0, n);
+        os.close();
+        in.close();
+    }
+
+    public static void chmod755(File f) {
+        try {
+            Os.chmod(f.getAbsolutePath(), 0755);
+        } catch (Throwable t) {
+            f.setExecutable(true, false);
+            f.setReadable(true, false);
+        }
+    }
+
+    public File downloadToFile(String urlStr, File out, LogCallback cb) throws Exception {
+        cb.onLog("Downloading:\n" + urlStr);
+        HttpURLConnection conn = null;
+        int redirects = 0;
+        String current = urlStr;
+        while (true) {
+            URL url = new URL(current);
+            conn = (HttpURLConnection) url.openConnection();
+            conn.setInstanceFollowRedirects(false);
+            conn.setConnectTimeout(30000);
+            conn.setReadTimeout(30000);
+            conn.setRequestProperty("User-Agent", "DistroDroid/1.0");
+            conn.connect();
+            int code = conn.getResponseCode();
+            if (code == 301 || code == 302 || code == 303 || code == 307 || code == 308) {
+                String loc = conn.getHeaderField("Location");
+                conn.disconnect();
+                if (loc == null) throw new RuntimeException("Redirect with no Location");
+                if (loc.startsWith("/")) {
+                    URL u = new URL(current);
+                    loc = u.getProtocol() + "://" + u.getHost() + loc;
+                } else if (!loc.startsWith("http")) {
+                    URL u = new URL(current);
+                    loc = new URL(u, loc).toString();
+                }
+                current = loc;
+                redirects++;
+                if (redirects > 20) throw new RuntimeException("Too many redirects");
+                cb.onLog("Redirect -> " + current);
+                continue;
+            }
+            if (code < 200 || code >= 300) {
+                throw new RuntimeException("HTTP " + code + " for " + current);
+            }
+            break;
+        }
+        long total = conn.getContentLengthLong();
+        InputStream in = new BufferedInputStream(conn.getInputStream());
+        OutputStream os = new BufferedOutputStream(new FileOutputStream(out));
+        byte[] buf = new byte[65536];
+        long got = 0;
+        int n;
+        long lastTs = System.currentTimeMillis();
+        while ((n = in.read(buf)) >= 0) {
+            os.write(buf, 0, n);
+            got += n;
+            long now = System.currentTimeMillis();
+            if (now - lastTs > 800) {
+                lastTs = now;
+                if (total > 0) {
+                    int pct = (int) (got * 100 / total);
+                    cb.onProgress(pct, "Downloading: " + humanSize(got) + " / " + humanSize(total) + " (" + pct + "%)");
+                } else {
+                    cb.onProgress(-1, "Downloading: " + humanSize(got));
+                }
+            }
+        }
+        os.close();
+        in.close();
+        conn.disconnect();
+        cb.onProgress(100, "Download complete: " + humanSize(got));
+        return out;
+    }
+
+    public static String humanSize(long b) {
+        if (b < 1024) return b + " B";
+        double kb = b / 1024.0;
+        if (kb < 1024) return String.format("%.1f KB", kb);
+        double mb = kb / 1024.0;
+        if (mb < 1024) return String.format("%.1f MB", mb);
+        double gb = mb / 1024.0;
+        return String.format("%.2f GB", gb);
+    }
+
+    public int runCommand(List<String> cmd, File workDir, List<String> extraEnv, LogCallback cb) throws Exception {
+        ProcessBuilder pb = new ProcessBuilder(cmd);
+        if (workDir != null) pb.directory(workDir);
+        pb.redirectErrorStream(true);
+        if (extraEnv != null) {
+            // extraEnv as KEY=VALUE
+            for (String e : extraEnv) {
+                int eq = e.indexOf('=');
+                if (eq > 0) pb.environment().put(e.substring(0, eq), e.substring(eq + 1));
+            }
+        }
+        Process p = pb.start();
+        BufferedReader br = new BufferedReader(new InputStreamReader(p.getInputStream(), "UTF-8"));
+        String line;
+        while ((line = br.readLine()) != null) {
+            cb.onLog(line);
+        }
+        br.close();
+        return p.waitFor();
+    }
+
+    public void extractArchive(File archive, File destRoot, LogCallback cb) throws Exception {
+        destRoot.mkdirs();
+        String name = archive.getName().toLowerCase();
+        File busybox = new File(prootDir(), "busybox");
+        File tarBin = new File(prootDir(), "tar");
+        File zstdBin = new File(prootDir(), "zstd");
+        ensureProotInstalled(cb);
+
+        // For .iso, special handling
+        if (name.endsWith(".iso")) {
+            extractIso(archive, destRoot, cb);
+            return;
+        }
+
+        boolean needsZstd = name.endsWith(".tar.zst") || name.endsWith(".tzst") || name.endsWith(".zst");
+        List<String> cmd = new ArrayList<String>();
+        if (needsZstd && tarBin.exists() && tarBin.canExecute()) {
+            // use bundled gnu tar + zstd
+            cmd.add(tarBin.getAbsolutePath());
+        } else if (busybox.exists() && busybox.canExecute()) {
+            cmd.add(busybox.getAbsolutePath());
+            cmd.add("tar");
+        } else if (tarBin.exists() && tarBin.canExecute()) {
+            cmd.add(tarBin.getAbsolutePath());
+        } else {
+            cmd.add("/system/bin/tar");
+        }
+        cmd.add("-xf");
+        cmd.add(archive.getAbsolutePath());
+        cmd.add("-C");
+        cmd.add(destRoot.getAbsolutePath());
+
+        List<String> env = new ArrayList<String>();
+        String path = prootDir().getAbsolutePath() + ":/system/bin:/system/xbin";
+        env.add("PATH=" + path);
+        env.add("LD_LIBRARY_PATH=" + prootDir().getAbsolutePath());
+        env.add("TMPDIR=" + tmpDir().getAbsolutePath());
+
+        cb.onLog("Extracting archive: " + archive.getName());
+        cb.onProgress(-1, "Extracting... this can take a while");
+        int rc = runCommand(cmd, null, env, cb);
+        if (rc != 0) {
+            // retry with system tar
+            cb.onLog("Primary extractor failed (rc=" + rc + "), retrying with /system/bin/tar ...");
+            List<String> cmd2 = new ArrayList<String>();
+            cmd2.add("/system/bin/tar");
+            cmd2.add("-xf");
+            cmd2.add(archive.getAbsolutePath());
+            cmd2.add("-C");
+            cmd2.add(destRoot.getAbsolutePath());
+            rc = runCommand(cmd2, null, env, cb);
+        }
+        if (rc != 0 && tarBin.exists()) {
+            // retry with bundled tar
+            cb.onLog("Retrying with bundled tar...");
+            List<String> cmd3 = new ArrayList<String>();
+            cmd3.add(tarBin.getAbsolutePath());
+            cmd3.add("-xf");
+            cmd3.add(archive.getAbsolutePath());
+            cmd3.add("-C");
+            cmd3.add(destRoot.getAbsolutePath());
+            rc = runCommand(cmd3, null, env, cb);
+        }
+        if (rc != 0) {
+            throw new RuntimeException("Extraction failed (exit code " + rc + "). The archive may be unsupported or corrupted.");
+        }
+        // Some rootfs tarballs extract into a subdir like "archlinux-aarch64/". Detect and flatten.
+        flattenIfNeeded(destRoot, cb);
+    }
+
+    private void flattenIfNeeded(File destRoot, LogCallback cb) {
+        File[] kids = destRoot.listFiles();
+        if (kids == null) return;
+        if (kids.length == 1 && kids[0].isDirectory()) {
+            File inner = kids[0];
+            // looks like a wrapped rootfs?
+            File innerEtc = new File(inner, "etc");
+            File innerBin = new File(inner, "bin");
+            File innerUsr = new File(inner, "usr");
+            if (innerEtc.exists() || innerBin.exists() || innerUsr.exists()) {
+                cb.onLog("Flattening nested rootfs directory: " + inner.getName());
+                File[] innerKids = inner.listFiles();
+                if (innerKids != null) {
+                    for (File k : innerKids) {
+                        k.renameTo(new File(destRoot, k.getName()));
+                    }
+                }
+                inner.delete();
+            }
+        }
+    }
+
+    public void extractIso(File iso, File destRoot, LogCallback cb) throws Exception {
+        cb.onLog("ISO detected: " + iso.getName());
+        cb.onLog("Trying to extract a Linux rootfs from the ISO...");
+        ensureProotInstalled(cb);
+        File tmp = new File(tmpDir(), "iso_extract");
+        deleteRecursive(tmp);
+        tmp.mkdirs();
+
+        String[] candidates = new String[] {
+            "live/filesystem.squashfs",
+            "casper/filesystem.squashfs",
+            "casper/filesystem.squashfs.gpg",
+            "LiveOS/squashfs.img",
+            "LiveOS/rootfs.img",
+            "arch/aarch64/airootfs.sfs",
+            "arch/x86_64/airootfs.sfs",
+            "live/filesystem.sfs",
+            "rootfs.squashfs",
+            "filesystem.squashfs",
+            "install/aarch64/rootfs.sfs"
+        };
+
+        boolean extractedSomething = false;
+        for (String cand : candidates) {
+            File out = new File(tmp, new File(cand).getName());
+            cb.onLog("Looking for: " + cand);
+            try {
+                boolean ok = IsoUtils.extractFile(iso, cand, out);
+                if (ok && out.exists() && out.length() > 1024) {
+                    cb.onLog("Found and extracted: " + cand + " (" + humanSize(out.length()) + ")");
+                    extractRootfsImage(out, destRoot, cb);
+                    extractedSomething = true;
+                    break;
+                } else {
+                    if (out.exists()) out.delete();
+                }
+            } catch (Throwable t) {
+                cb.onLog("  not found / error: " + t.getMessage());
+                if (out.exists()) out.delete();
+            }
+        }
+
+        if (!extractedSomething) {
+            cb.onLog("No known rootfs path found. Scanning ISO contents...");
+            try {
+                java.util.List<String> listing = IsoUtils.listTopPaths(iso, 200);
+                String found = null;
+                for (String entry : listing) {
+                    String lower = entry.toLowerCase();
+                    if (lower.contains("filesystem.squashfs") || lower.contains("rootfs.sfs") || lower.contains("airootfs.sfs") || lower.contains("rootfs.img") || lower.contains("squashfs.img")) {
+                        // entry format: "[F] path (size)"
+                        int s = entry.indexOf("] ");
+                        int e = entry.lastIndexOf(" (");
+                        if (s >= 0 && e > s) {
+                            found = entry.substring(s + 2, e).trim();
+                            cb.onLog("Candidate: " + found);
+                            break;
+                        }
+                    }
+                }
+                if (found != null) {
+                    File out = new File(tmp, new File(found).getName());
+                    boolean ok = IsoUtils.extractFile(iso, found, out);
+                    if (ok && out.exists() && out.length() > 1024) {
+                        cb.onLog("Extracted: " + found);
+                        extractRootfsImage(out, destRoot, cb);
+                        extractedSomething = true;
+                    }
+                } else {
+                    cb.onLog("ISO top entries (first 40):");
+                    int n = 0;
+                    for (String e : listing) { cb.onLog("  " + e); if (++n >= 40) break; }
+                }
+            } catch (Throwable t) {
+                cb.onLog("ISO scan failed: " + t.getMessage());
+            }
+        }
+
+        if (!extractedSomething) {
+            throw new RuntimeException("Could not find a portable Linux rootfs inside this ISO.\n" +
+                "This ISO may be a bootable installer that requires a VM/kernel to boot.\n" +
+                "Tip: use a distro rootfs tarball (.tar.gz/.tar.xz/.tar.zst) for best results, or a live ISO that contains live/filesystem.squashfs.");
+        }
+        deleteRecursive(tmp);
+    }
+
+    private String scanIsoForSquashfs(File iso, LogCallback cb) {
+        // Minimal ISO9660 scan for filenames ending with .squashfs or .sfs
+        try {
+            java.io.RandomAccessFile raf = new java.io.RandomAccessFile(iso, "r");
+            byte[] sector = new byte[2048];
+            long size = raf.length();
+            // scan directory records naively for strings
+            // read up to first 32MB to find path table / dir records
+            long limit = Math.min(size, 32L * 1024 * 1024);
+            byte[] buf = new byte[1024 * 1024];
+            String best = null;
+            for (long pos = 0; pos < limit; pos += buf.length) {
+                raf.seek(pos);
+                int n = raf.read(buf);
+                if (n <= 0) break;
+                String chunk = new String(buf, 0, n, "ISO-8859-1");
+                best = findNameInChunk(chunk, ".squashfs", best);
+                best = findNameInChunk(chunk, ".sfs", best);
+                if (best != null && best.toLowerCase().contains("filesystem")) {
+                    raf.close();
+                    cb.onLog("Found candidate in ISO: " + best);
+                    return best;
+                }
+            }
+            raf.close();
+            if (best != null) cb.onLog("Found candidate in ISO: " + best);
+            return best;
+        } catch (Throwable t) {
+            cb.onLog("ISO scan error: " + t.getMessage());
+            return null;
+        }
+    }
+
+    private String findNameInChunk(String chunk, String ext, String currentBest) {
+        int idx = 0;
+        while ((idx = chunk.toLowerCase().indexOf(ext, idx)) >= 0) {
+            // walk back to find start of name
+            int start = idx;
+            while (start > 0) {
+                char c = chunk.charAt(start - 1);
+                if (Character.isLetterOrDigit(c) || c == '_' || c == '-' || c == '.' || c == '/') start--;
+                else break;
+            }
+            int end = idx + ext.length();
+            String name = chunk.substring(start, end).trim();
+            if (name.length() > ext.length() + 1 && name.length() < 200) {
+                // prefer paths containing live/casper/arch/LiveOS
+                if (currentBest == null) currentBest = name;
+                else if (scoreName(name) > scoreName(currentBest)) currentBest = name;
+            }
+            idx = end;
+        }
+        return currentBest;
+    }
+
+    private int scoreName(String n) {
+        String l = n.toLowerCase();
+        int s = 0;
+        if (l.contains("filesystem")) s += 10;
+        if (l.contains("rootfs")) s += 8;
+        if (l.contains("live")) s += 3;
+        if (l.contains("casper")) s += 3;
+        if (l.contains("arch")) s += 2;
+        if (l.endsWith(".squashfs")) s += 2;
+        if (l.endsWith(".sfs")) s += 1;
+        return s;
+    }
+
+    private void extractRootfsImage(File image, File destRoot, LogCallback cb) throws Exception {
+        String name = image.getName().toLowerCase();
+        if (name.endsWith(".squashfs") || name.endsWith(".sfs") || name.endsWith(".img") || name.endsWith(".sqfs")) {
+            // try unsquashfs
+            File unsquash = new File(prootDir(), "unsquashfs");
+            if (!unsquash.exists() || !unsquash.canExecute()) {
+                throw new RuntimeException("Found " + name + " inside ISO but unsquashfs tool is missing.");
+            }
+            cb.onLog("Extracting squashfs: " + image.getName());
+            cb.onProgress(-1, "Extracting squashfs (this can take a while)...");
+            // unsquashfs -f -d destRoot image
+            List<String> cmd = new ArrayList<String>();
+            cmd.add(unsquash.getAbsolutePath());
+            cmd.add("-f");
+            cmd.add("-d");
+            cmd.add(destRoot.getAbsolutePath());
+            cmd.add(image.getAbsolutePath());
+            int rc = runCommand(cmd, null, null, cb);
+            if (rc != 0) {
+                throw new RuntimeException("unsquashfs failed (exit " + rc + "). The image may use an unsupported compression (xz/zstd). Try a rootfs tarball instead.");
+            }
+            flattenIfNeeded(destRoot, cb);
+        } else if (name.endsWith(".tar") || name.endsWith(".tar.gz") || name.endsWith(".tgz") || name.endsWith(".tar.xz") || name.endsWith(".tar.zst")) {
+            extractArchive(image, destRoot, cb);
+        } else {
+            // try as tar anyway
+            extractArchive(image, destRoot, cb);
+        }
+    }
+
+    public void setupDistro(String id, String name, LogCallback cb) throws Exception {
+        File root = rootfsDir(id);
+        // basic setup: resolv.conf, hosts, tmp perms
+        cb.onLog("Configuring distro...");
+        File etc = new File(root, "etc");
+        etc.mkdirs();
+
+        // resolv.conf
+        writeFile(new File(etc, "resolv.conf"), "nameserver 8.8.8.8\nnameserver 1.1.1.1\nnameserver 9.9.9.9\n");
+        // hosts
+        File hosts = new File(etc, "hosts");
+        if (!hosts.exists()) {
+            writeFile(hosts, "127.0.0.1 localhost\n::1 localhost\n");
+        }
+        // profile for DistroDroid
+        File profile = new File(etc, "profile.d");
+        profile.mkdirs();
+        writeFile(new File(profile, "distrodroid.sh"),
+            "export PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin\n" +
+            "export LANG=C.UTF-8\n" +
+            "export TERM=xterm-256color\n" +
+            "export TMPDIR=/tmp\n" +
+            "export ANDROID_ART_ROOT=/apex/com.android.art\n" +
+            "export ANDROID_I18N_ROOT=/apex/com.android.i18n\n" +
+            "export ANDROID_TZDATA_ROOT=/apex/com.android.tzdata\n" +
+            "[ -d /usr/local/bin ] || mkdir -p /usr/local/bin 2>/dev/null\n" +
+            "echo 'Welcome to " + name.replace("'", "") + " on DistroDroid (no root)'\n"
+        );
+
+        // tmp
+        new File(root, "tmp").mkdirs();
+        new File(root, "root").mkdirs();
+        new File(root, "var/tmp").mkdirs();
+
+        // distro-specific post setup
+        if ("mint".equals(id)) {
+            cb.onLog("Applying Linux Mint setup (Ubuntu base + Mint branding)...");
+            setupMint(root, cb);
+        }
+        if ("kali".equals(id)) {
+            cb.onLog("Kali rootfs ready. Full Kali tools are included in the nethunter rootfs.");
+        }
+        if ("gentoo".equals(id)) {
+            cb.onLog("Gentoo stage3 ready. Run 'emerge --sync' after first boot to set up portage.");
+            // gentoo needs resolv.conf and portage dir
+            new File(root, "var/db/repos/gentoo").mkdirs();
+        }
+        if ("arch".equals(id)) {
+            cb.onLog("Arch Linux ARM ready. Run 'pacman-key --init && pacman-key --populate archlinuxarm' on first boot if needed.");
+            // fix pacman.conf for arm
+            File pacman = new File(etc, "pacman.conf");
+            if (pacman.exists()) {
+                // ok
+            }
+        }
+
+        // Write a helper script inside the rootfs
+        File usrLocalBin = new File(root, "usr/local/bin");
+        usrLocalBin.mkdirs();
+        writeFile(new File(usrLocalBin, "distrodroid-fixdns"),
+            "#!/bin/sh\n" +
+            "echo 'nameserver 8.8.8.8' > /etc/resolv.conf\n" +
+            "echo 'nameserver 1.1.1.1' >> /etc/resolv.conf\n" +
+            "echo 'DNS configured.'\n");
+        new File(usrLocalBin, "distrodroid-fixdns").setExecutable(true, false);
+
+        writeMeta(id, name, "installed");
+        cb.onLog("Setup complete.");
+    }
+
+    private void setupMint(File root, LogCallback cb) throws Exception {
+        // Mint is Ubuntu-based. We configure Mint branding and add mint sources note.
+        File etc = new File(root, "etc");
+        writeFile(new File(etc, "os-release"),
+            "NAME=\"Linux Mint (DistroDroid)\"\n" +
+            "VERSION=\"DistroDroid Ubuntu base\"\n" +
+            "ID=linuxmint\n" +
+            "ID_LIKE=ubuntu\n" +
+            "PRETTY_NAME=\"Linux Mint (Ubuntu ARM64 base - DistroDroid)\"\n" +
+            "HOME_URL=\"https://linuxmint.com/\"\n");
+        writeFile(new File(etc, "issue"), "Linux Mint (DistroDroid Ubuntu base) \\n \\l\n");
+        // add a setup script the user can run to install mint packages on ARM64 where available
+        File usrLocalBin = new File(root, "usr/local/bin");
+        usrLocalBin.mkdirs();
+        writeFile(new File(usrLocalBin, "mint-setup"),
+            "#!/bin/sh\n" +
+            "set -e\n" +
+            "echo 'Configuring Linux Mint-style environment on Ubuntu base...'\n" +
+            "apt-get update\n" +
+            "apt-get install -y sudo curl wget nano ca-certificates gnupg lsb-release\n" +
+            "echo 'Base packages installed.'\n" +
+            "echo 'Note: Linux Mint does not publish official ARM64 rootfs images.'\n" +
+            "echo 'This system uses an Ubuntu ARM64 base with Mint branding.'\n" +
+            "echo 'You can install desktop/tools packages with apt as needed.'\n");
+        new File(usrLocalBin, "mint-setup").setExecutable(true, false);
+        cb.onLog("Mint branding applied. Run 'mint-setup' inside the distro for extra packages.");
+    }
+
+    public void writeFile(File f, String content) throws Exception {
+        File p = f.getParentFile();
+        if (p != null) p.mkdirs();
+        FileWriter fw = new FileWriter(f);
+        fw.write(content);
+        fw.close();
+    }
+
+    public String resolveGentooUrl(LogCallback cb) throws Exception {
+        String indexUrl = "https://distfiles.gentoo.org/releases/arm64/autobuilds/latest-stage3-arm64-openrc.txt";
+        cb.onLog("Resolving latest Gentoo stage3 from: " + indexUrl);
+        URL url = new URL(indexUrl);
+        HttpURLConnection conn = (HttpURLConnection) url.openConnection();
+        conn.setConnectTimeout(20000);
+        conn.setReadTimeout(20000);
+        conn.setRequestProperty("User-Agent", "DistroDroid/1.0");
+        BufferedReader br = new BufferedReader(new InputStreamReader(conn.getInputStream(), "UTF-8"));
+        String line;
+        String path = null;
+        while ((line = br.readLine()) != null) {
+            line = line.trim();
+            if (line.isEmpty() || line.startsWith("#")) continue;
+            // format: <path> <size> ...
+            String[] parts = line.split("\\s+");
+            if (parts.length >= 1 && parts[0].contains("stage3-arm64-openrc")) {
+                path = parts[0];
+                break;
+            }
+        }
+        br.close();
+        conn.disconnect();
+        if (path == null) throw new RuntimeException("Could not resolve latest Gentoo stage3 URL");
+        if (path.startsWith("http")) return path;
+        return "https://distfiles.gentoo.org/releases/arm64/autobuilds/" + path;
+    }
+
+    public List<String> buildProotCommand(String distroId, String command) {
+        File root = rootfsDir(distroId);
+        File proot = new File(prootDir(), "proot");
+        File loader = new File(prootDir(), "loader");
+
+        List<String> cmd = new ArrayList<String>();
+        cmd.add(proot.getAbsolutePath());
+        // -0 means fake root (uid 0) which is useful for package managers
+        cmd.add("-0");
+        cmd.add("--link2symlink");
+        cmd.add("-r"); cmd.add(root.getAbsolutePath());
+        cmd.add("-b"); cmd.add("/dev");
+        cmd.add("-b"); cmd.add("/proc");
+        cmd.add("-b"); cmd.add("/sys");
+        // bind android storage/network related
+        if (new File("/apex").exists()) { cmd.add("-b"); cmd.add("/apex"); }
+        if (new File("/system").exists()) { cmd.add("-b"); cmd.add("/system"); }
+        if (new File("/storage").exists()) { cmd.add("-b"); cmd.add("/storage"); }
+        if (new File("/sdcard").exists()) { cmd.add("-b"); cmd.add("/sdcard"); }
+        // bind app's tmp
+        cmd.add("-b"); cmd.add(tmpDir().getAbsolutePath() + ":/tmp");
+        cmd.add("-w"); cmd.add("/root");
+        cmd.add("/usr/bin/env");
+        cmd.add("-i");
+        cmd.add("HOME=/root");
+        cmd.add("TERM=xterm-256color");
+        cmd.add("LANG=C.UTF-8");
+        cmd.add("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games");
+        cmd.add("TMPDIR=/tmp");
+        cmd.add("PROOT_TMP_DIR=" + tmpDir().getAbsolutePath());
+
+        // pick shell
+        String shell = detectShell(root);
+        cmd.add(shell);
+        if (command != null && command.trim().length() > 0) {
+            cmd.add("-lc");
+            cmd.add(command);
+        } else {
+            cmd.add("-l");
+        }
+        return cmd;
+    }
+
+    public String detectShell(File root) {
+        String[] candidates = new String[] {"/bin/bash", "/usr/bin/bash", "/bin/ash", "/bin/sh", "/usr/bin/sh"};
+        for (String c : candidates) {
+            File f = new File(root, c.substring(1));
+            if (f.exists()) return c;
+        }
+        return "/bin/sh";
+    }
+
+    public String[] buildProotEnv() {
+        File proot = new File(prootDir(), "proot");
+        File loader = new File(prootDir(), "loader");
+        String nativeLibDir = ctx.getApplicationInfo().nativeLibraryDir;
+        List<String> env = new ArrayList<String>();
+        env.add("PROOT_LOADER=" + loader.getAbsolutePath());
+        env.add("PROOT_NO_SECCOMP=1");
+        env.add("PROOT_TMP_DIR=" + tmpDir().getAbsolutePath());
+        env.add("HOME=/root");
+        env.add("TERM=xterm-256color");
+        env.add("LANG=C.UTF-8");
+        env.add("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
+        env.add("LD_LIBRARY_PATH=" + prootDir().getAbsolutePath() + ":" + nativeLibDir);
+        env.add("TMPDIR=" + tmpDir().getAbsolutePath());
+        // Android DNS helper: some devices need this
+        env.add("ANDROID_ROOT=/system");
+        env.add("ANDROID_DATA=/data");
+        return env.toArray(new String[0]);
+    }
+
+    public static long dirSize(File f) {
+        if (f == null || !f.exists()) return 0;
+        if (f.isFile()) return f.length();
+        long s = 0;
+        File[] kids = f.listFiles();
+        if (kids != null) {
+            for (File k : kids) {
+                if (k.isDirectory()) s += dirSize(k);
+                else s += k.length();
+            }
+        }
+        return s;
+    }
+
+    public void deleteRecursive(File f) {
+        if (f == null || !f.exists()) return;
+        if (f.isDirectory()) {
+            File[] kids = f.listFiles();
+            if (kids != null) for (File k : kids) deleteRecursive(k);
+        }
+        f.delete();
+    }
+}
