@@ -17,11 +17,6 @@
 #include <pty.h>
 #endif
 
-static int set_cloexec(int fd) {
-    int flags = fcntl(fd, F_GETFD);
-    if (flags < 0) return -1;
-    return fcntl(fd, F_SETFD, flags | FD_CLOEXEC);
-}
 
 JNIEXPORT jintArray JNICALL
 Java_com_distrodroid_app_Pty_create(JNIEnv *env, jclass clazz, jobjectArray cmd, jobjectArray envp, jstring cwd, jint rows, jint cols) {

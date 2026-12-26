@@ -38,7 +38,35 @@ public class DistroManager {
     public File filesDir() { return ctx.getFilesDir(); }
     public File distrosDir() { File f = new File(filesDir(), "distros"); f.mkdirs(); return f; }
     public File tmpDir() { File f = new File(filesDir(), "tmp"); f.mkdirs(); return f; }
-    public File prootDir() { File f = new File(filesDir(), "proot"); f.mkdirs(); return f; }
+    public File prootDir() {
+        // codeCacheDir is app-writable and executable (unlike filesDir on Android 10+).
+        File f = new File(ctx.getCodeCacheDir(), "proot");
+        if (!f.exists()) f.mkdirs();
+        return f;
+    }
+
+    public File nativeBinDir() {
+        return new File(ctx.getApplicationInfo().nativeLibraryDir);
+    }
+
+    private File bin(String mappedName, String assetName) {
+        // Prefer nativeLibraryDir: Android marks it executable (important on Android 10+ where
+        // executing from app data dirs can fail with EACCES / "permission denied").
+        // These are bundled as libdd*.so in jniLibs and extracted by the package manager.
+        File n = new File(nativeBinDir(), mappedName);
+        if (n.exists()) return n;
+        // Fallback: copy in codeCacheDir (executable on most devices).
+        File a = new File(prootDir(), assetName);
+        if (a.exists()) return a;
+        return n;
+    }
+
+    public File prootBin() { return bin("libddproot.so", "proot"); }
+    public File loaderBin() { return bin("libddloader.so", "loader"); }
+    public File busyboxBin() { return bin("libddbusybox.so", "busybox"); }
+    public File tarBin() { return bin("libddtar.so", "tar"); }
+    public File zstdBin() { return bin("libddzstd.so", "zstd"); }
+    public File unsquashfsBin() { return bin("libddunsquashfs.so", "unsquashfs"); }
     public File distroDir(String id) { return new File(distrosDir(), sanitize(id)); }
     public File rootfsDir(String id) { return new File(distroDir(id), "rootfs"); }
     public File metaFile(String id) { return new File(distroDir(id), "distro.json"); }
@@ -120,29 +148,76 @@ public class DistroManager {
     }
 
     public void ensureProotInstalled(LogCallback cb) throws Exception {
-        File proot = new File(prootDir(), "proot");
-        File loader = new File(prootDir(), "loader");
-        File libtalloc = new File(prootDir(), "libtalloc.so.2");
-        File libshmem = new File(prootDir(), "libandroid-shmem.so");
-        File busybox = new File(prootDir(), "busybox");
+        File dir = prootDir();
+        dir.mkdirs();
 
-        copyAssetIfNeeded("proot/proot", proot);
-        copyAssetIfNeeded("proot/loader", loader);
-        copyAssetIfNeeded("proot/libtalloc.so.2", libtalloc);
-        copyAssetIfNeeded("proot/libandroid-shmem.so", libshmem);
-        copyAssetIfNeeded("proot/busybox", busybox);
+        // Also copy bundled assets to codeCacheDir as fallback (some devices block exec from data dirs).
+        try {
+            String[] assets = ctx.getAssets().list("proot");
+            if (assets != null) {
+                for (String name : assets) {
+                    File out = new File(dir, name);
+                    try { copyAssetIfNeeded("proot/" + name, out); chmod755(out); } catch (Throwable ignored) {}
+                }
+            }
+        } catch (Throwable t) {
+            cb.onLog("Asset copy warning: " + t.getMessage());
+        }
 
-        // also make sure loader is named exactly what proot expects? proot uses PROOT_LOADER env
+        File proot = prootBin();
+        File loader = loaderBin();
+        if (!proot.exists()) throw new RuntimeException("Bundled proot binary missing. Looked in " + nativeBinDir() + " and " + dir);
+        if (!loader.exists()) throw new RuntimeException("Bundled proot loader missing. Looked in " + nativeBinDir() + " and " + dir);
         chmod755(proot);
         chmod755(loader);
-        chmod755(busybox);
-        chmod755(libtalloc);
-        chmod755(libshmem);
+
+        // Self-test proot so we fail early with a clear message
+        String err = prootSelfTestError();
+        if (err != null) {
+            throw new RuntimeException("PRoot cannot run on this device: " + err
+                + "\nproot=" + proot + " exists=" + proot.exists() + " canExec=" + proot.canExecute() + " size=" + proot.length()
+                + "\nloader=" + loader + " exists=" + loader.exists()
+                + "\nnativeLibDir=" + nativeBinDir());
+        }
+    }
+
+    private boolean prootSelfTestOk() {
+        try {
+            String err = prootSelfTestError();
+            return err == null;
+        } catch (Throwable t) {
+            return false;
+        }
+    }
+
+    private String prootSelfTestError() {
+        try {
+            File proot = prootBin();
+            File loader = loaderBin();
+            ProcessBuilder pb = new ProcessBuilder(proot.getAbsolutePath(), "--version");
+            pb.redirectErrorStream(true);
+            pb.environment().put("PROOT_LOADER", loader.getAbsolutePath());
+            pb.environment().put("PROOT_NO_SECCOMP", "1");
+            pb.environment().put("LD_LIBRARY_PATH", nativeBinDir().getAbsolutePath() + ":" + prootDir().getAbsolutePath());
+            pb.environment().put("PROOT_TMP_DIR", tmpDir().getAbsolutePath());
+            pb.environment().put("TMPDIR", tmpDir().getAbsolutePath());
+            Process p = pb.start();
+            java.io.BufferedReader br = new java.io.BufferedReader(new java.io.InputStreamReader(p.getInputStream()));
+            StringBuilder sb = new StringBuilder();
+            String line; while ((line = br.readLine()) != null) { sb.append(line).append("\n"); }
+            int rc = p.waitFor();
+            String out = sb.toString();
+            if (rc == 0 || out.toLowerCase().contains("proot")) return null;
+            return "exit=" + rc + " out=" + out;
+        } catch (Throwable t) {
+            return t.toString();
+        }
     }
 
     private void copyAssetIfNeeded(String assetName, File out) throws Exception {
         // Always overwrite to allow upgrades
-        out.getParentFile().mkdirs();
+        File parent = out.getParentFile();
+        if (parent != null) parent.mkdirs();
         InputStream in = ctx.getAssets().open(assetName);
         OutputStream os = new FileOutputStream(out);
         byte[] buf = new byte[65536];
@@ -259,9 +334,9 @@ public class DistroManager {
     public void extractArchive(File archive, File destRoot, LogCallback cb) throws Exception {
         destRoot.mkdirs();
         String name = archive.getName().toLowerCase();
-        File busybox = new File(prootDir(), "busybox");
-        File tarBin = new File(prootDir(), "tar");
-        File zstdBin = new File(prootDir(), "zstd");
+        File busybox = busyboxBin();
+        File tarBinFile = tarBin();
+        File zstdBinFile = zstdBin();
         ensureProotInstalled(cb);
 
         // For .iso, special handling
@@ -272,14 +347,14 @@ public class DistroManager {
 
         boolean needsZstd = name.endsWith(".tar.zst") || name.endsWith(".tzst") || name.endsWith(".zst");
         List<String> cmd = new ArrayList<String>();
-        if (needsZstd && tarBin.exists() && tarBin.canExecute()) {
+        if (needsZstd && tarBinFile.exists()) {
             // use bundled gnu tar + zstd
-            cmd.add(tarBin.getAbsolutePath());
-        } else if (busybox.exists() && busybox.canExecute()) {
+            cmd.add(tarBinFile.getAbsolutePath());
+        } else if (busybox.exists()) {
             cmd.add(busybox.getAbsolutePath());
             cmd.add("tar");
-        } else if (tarBin.exists() && tarBin.canExecute()) {
-            cmd.add(tarBin.getAbsolutePath());
+        } else if (tarBinFile.exists()) {
+            cmd.add(tarBinFile.getAbsolutePath());
         } else {
             cmd.add("/system/bin/tar");
         }
@@ -289,10 +364,11 @@ public class DistroManager {
         cmd.add(destRoot.getAbsolutePath());
 
         List<String> env = new ArrayList<String>();
-        String path = prootDir().getAbsolutePath() + ":/system/bin:/system/xbin";
+        String path = nativeBinDir().getAbsolutePath() + ":" + prootDir().getAbsolutePath() + ":/system/bin:/system/xbin";
         env.add("PATH=" + path);
-        env.add("LD_LIBRARY_PATH=" + prootDir().getAbsolutePath());
+        env.add("LD_LIBRARY_PATH=" + nativeBinDir().getAbsolutePath() + ":" + prootDir().getAbsolutePath());
         env.add("TMPDIR=" + tmpDir().getAbsolutePath());
+        env.add("PROOT_TMP_DIR=" + tmpDir().getAbsolutePath());
 
         cb.onLog("Extracting archive: " + archive.getName());
         cb.onProgress(-1, "Extracting... this can take a while");
@@ -308,11 +384,11 @@ public class DistroManager {
             cmd2.add(destRoot.getAbsolutePath());
             rc = runCommand(cmd2, null, env, cb);
         }
-        if (rc != 0 && tarBin.exists()) {
+        if (rc != 0 && tarBinFile.exists()) {
             // retry with bundled tar
             cb.onLog("Retrying with bundled tar...");
             List<String> cmd3 = new ArrayList<String>();
-            cmd3.add(tarBin.getAbsolutePath());
+            cmd3.add(tarBinFile.getAbsolutePath());
             cmd3.add("-xf");
             cmd3.add(archive.getAbsolutePath());
             cmd3.add("-C");
@@ -506,8 +582,8 @@ public class DistroManager {
         String name = image.getName().toLowerCase();
         if (name.endsWith(".squashfs") || name.endsWith(".sfs") || name.endsWith(".img") || name.endsWith(".sqfs")) {
             // try unsquashfs
-            File unsquash = new File(prootDir(), "unsquashfs");
-            if (!unsquash.exists() || !unsquash.canExecute()) {
+            File unsquash = unsquashfsBin();
+            if (!unsquash.exists()) {
                 throw new RuntimeException("Found " + name + " inside ISO but unsquashfs tool is missing.");
             }
             cb.onLog("Extracting squashfs: " + image.getName());
@@ -519,7 +595,10 @@ public class DistroManager {
             cmd.add("-d");
             cmd.add(destRoot.getAbsolutePath());
             cmd.add(image.getAbsolutePath());
-            int rc = runCommand(cmd, null, null, cb);
+            List<String> uenv = new ArrayList<String>();
+            uenv.add("LD_LIBRARY_PATH=" + nativeBinDir().getAbsolutePath() + ":" + prootDir().getAbsolutePath());
+            uenv.add("TMPDIR=" + tmpDir().getAbsolutePath());
+            int rc = runCommand(cmd, null, uenv, cb);
             if (rc != 0) {
                 throw new RuntimeException("unsquashfs failed (exit " + rc + "). The image may use an unsupported compression (xz/zstd). Try a rootfs tarball instead.");
             }
@@ -668,8 +747,8 @@ public class DistroManager {
 
     public List<String> buildProotCommand(String distroId, String command) {
         File root = rootfsDir(distroId);
-        File proot = new File(prootDir(), "proot");
-        File loader = new File(prootDir(), "loader");
+        File proot = prootBin();
+        File loader = loaderBin();
 
         List<String> cmd = new ArrayList<String>();
         cmd.add(proot.getAbsolutePath());
@@ -691,10 +770,13 @@ public class DistroManager {
         cmd.add("/usr/bin/env");
         cmd.add("-i");
         cmd.add("HOME=/root");
+        cmd.add("USER=root");
+        cmd.add("LOGNAME=root");
         cmd.add("TERM=xterm-256color");
         cmd.add("LANG=C.UTF-8");
         cmd.add("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin:/usr/games:/usr/local/games");
         cmd.add("TMPDIR=/tmp");
+        cmd.add("COLORTERM=truecolor");
         cmd.add("PROOT_TMP_DIR=" + tmpDir().getAbsolutePath());
 
         // pick shell
@@ -719,18 +801,19 @@ public class DistroManager {
     }
 
     public String[] buildProotEnv() {
-        File proot = new File(prootDir(), "proot");
-        File loader = new File(prootDir(), "loader");
+        File proot = prootBin();
+        File loader = loaderBin();
         String nativeLibDir = ctx.getApplicationInfo().nativeLibraryDir;
         List<String> env = new ArrayList<String>();
         env.add("PROOT_LOADER=" + loader.getAbsolutePath());
         env.add("PROOT_NO_SECCOMP=1");
         env.add("PROOT_TMP_DIR=" + tmpDir().getAbsolutePath());
+        env.add("PROOT_LOADER_32=" + loader.getAbsolutePath());
         env.add("HOME=/root");
         env.add("TERM=xterm-256color");
         env.add("LANG=C.UTF-8");
         env.add("PATH=/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin");
-        env.add("LD_LIBRARY_PATH=" + prootDir().getAbsolutePath() + ":" + nativeLibDir);
+        env.add("LD_LIBRARY_PATH=" + nativeLibDir + ":" + prootDir().getAbsolutePath());
         env.add("TMPDIR=" + tmpDir().getAbsolutePath());
         // Android DNS helper: some devices need this
         env.add("ANDROID_ROOT=/system");

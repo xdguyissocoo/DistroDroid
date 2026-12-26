@@ -28,6 +28,12 @@ $CC -shared -fPIC -O2 -Wall \
   app/src/main/jni/term.c \
   -llog
 
+# Bundle proot/tool binaries as native libs so Android extracts them into nativeLibraryDir (executable).
+# This avoids "permission denied" when executing from app data dirs on Android 10+.
+if [ -d app/src/main/jniLibs/arm64-v8a ]; then
+  cp app/src/main/jniLibs/arm64-v8a/libdd*.so "$BUILD/native/lib/arm64-v8a/" 2>/dev/null || true
+fi
+
 echo "==> Compile resources"
 "$AAPT2" compile --dir app/src/main/res -o "$BUILD/res.zip"
 

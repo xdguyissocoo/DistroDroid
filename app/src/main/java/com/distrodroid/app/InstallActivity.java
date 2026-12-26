@@ -249,11 +249,19 @@ public class InstallActivity extends Activity {
                     Toast.makeText(InstallActivity.this, d.name + " installed", Toast.LENGTH_LONG).show();
                 });
             } catch (final Throwable t) {
-                appendLog("ERROR: " + t.getMessage());
-                t.printStackTrace();
+                final String msg = (t.getMessage() != null && !t.getMessage().isEmpty()) ? t.getMessage() : t.toString();
+                appendLog("ERROR: " + msg);
+                try {
+                    java.io.StringWriter sw = new java.io.StringWriter();
+                    t.printStackTrace(new java.io.PrintWriter(sw));
+                    String st = sw.toString();
+                    if (st.length() > 2000) st = st.substring(0, 2000);
+                    appendLog(st);
+                } catch (Throwable ignored) {}
                 try { if (archive != null && archive.exists()) archive.delete(); } catch (Throwable ignored) {}
                 // cleanup partial install
-                try { dm.deleteRecursive(dm.distroDir(d.id)); } catch (Throwable ignored) {}
+                // keep partial dir only if we want debugging? no, clean up
+        try { dm.deleteRecursive(dm.distroDir(d.id)); } catch (Throwable ignored) {}
                 runOnUiThread(() -> {
                     installing = false;
                     btnInstall.setEnabled(true);
@@ -327,8 +335,15 @@ public class InstallActivity extends Activity {
                     Toast.makeText(InstallActivity.this, name + " imported", Toast.LENGTH_LONG).show();
                 });
             } catch (final Throwable t) {
-                appendLog("ERROR: " + t.getMessage());
-                t.printStackTrace();
+                final String msg = (t.getMessage() != null && !t.getMessage().isEmpty()) ? t.getMessage() : t.toString();
+                appendLog("ERROR: " + msg);
+                try {
+                    java.io.StringWriter sw = new java.io.StringWriter();
+                    t.printStackTrace(new java.io.PrintWriter(sw));
+                    String st = sw.toString();
+                    if (st.length() > 2000) st = st.substring(0, 2000);
+                    appendLog(st);
+                } catch (Throwable ignored) {}
                 try { if (archive != null && archive.exists()) archive.delete(); } catch (Throwable ignored) {}
                 try { dm.deleteRecursive(dm.distroDir(id)); } catch (Throwable ignored) {}
                 runOnUiThread(() -> {
